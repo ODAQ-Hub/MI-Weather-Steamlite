@@ -3,6 +3,7 @@
 Palaišana:  streamlit run weather_streamlit.py
 """
 
+import altair as alt
 import pandas as pd
 import requests
 import streamlit as st
@@ -128,7 +129,7 @@ PER_ROW = 7
 for i, d in enumerate(dates):
     if i % PER_ROW == 0:  # jauna rinda ik pēc 7 dienām
         cols = st.columns(PER_ROW)
-    with cols[i % PER_ROW]:
+    with cols[i % PER_ROW], st.container(border=True):
         st.markdown(f"**{WEEKDAYS[d.weekday()]} {d.day}.{d.month:02d}.**")
         st.markdown(describe(daily["weather_code"][i]))
         st.markdown(f"{daily['temperature_2m_max'][i]:.0f}° / {daily['temperature_2m_min'][i]:.0f}°")
@@ -153,13 +154,109 @@ hourly = pd.DataFrame({
     "Laiks": pd.to_datetime(data["hourly"]["time"]),
     "Temperatūra °C": data["hourly"]["temperature_2m"],
     "Nokrišņi mm": data["hourly"]["precipitation"],
-}).set_index("Laiks")
+})
+
+WARM_COLOR = "#e4572e"
+COLD_COLOR = "#2e86de"
+
+# Fona joslas: katra diena ir savs taisnstūris, katra otrā – par 10% tumšāka
+day_bands = pd.DataFrame({"start": dates, "end": dates + pd.Timedelta(days=1)})
+day_bands["shaded"] = [i % 2 == 1 for i in range(len(day_bands))]
+day_bands["label"] = [f"{WEEKDAYS[d.weekday()]} {d.day}.{d.month:02d}." for d in dates]
+
+
+def night_periods():
+    """Nakts intervāli: no saulrieta līdz nākamās dienas saullēktam."""
+    sunrises = [pd.to_datetime(t) if t else None for t in daily["sunrise"]]
+    sunsets = [pd.to_datetime(t) if t else None for t in daily["sunset"]]
+    chart_start, chart_end = dates[0], dates[-1] + pd.Timedelta(days=1)
+    edges = [chart_start]  # pirms pirmā saullēkta ir nakts
+    for rise, sset in zip(sunrises, sunsets):
+        if rise is None or sset is None:  # polārā diena/nakts – izlaižam
+            continue
+        edges += [rise, sset]
+    edges.append(chart_end)
+    rows = [{"start": edges[i], "end": edges[i + 1]} for i in range(0, len(edges) - 1, 2)
+            if edges[i] < edges[i + 1]]
+    return pd.DataFrame(rows, columns=["start", "end"])
+
+
+nights = night_periods()
+now = pd.to_datetime(cur["time"])  # pilsētas vietējais laiks
+
+
+def temperature_segments():
+    """Sadala temperatūras līniju siltajos (>= 0) un aukstajos (< 0) posmos.
+    Nulles šķērsošanas vietā ievieto punktu ar 0 °C, lai krāsas saskartos bez spraugām."""
+    rows, seg, prev = [], 0, None
+    for t, v in zip(hourly["Laiks"], hourly["Temperatūra °C"]):
+        if v is None or pd.isna(v):
+            continue
+        kind = "silts" if v >= 0 else "auksts"
+        if prev is not None and kind != prev[2]:
+            pt, pv, pkind = prev
+            tc = pt + (t - pt) * (pv / (pv - v))
+            rows.append({"Laiks": tc, "Temperatūra °C": 0.0, "kind": pkind, "seg": seg})
+            seg += 1
+            rows.append({"Laiks": tc, "Temperatūra °C": 0.0, "kind": kind, "seg": seg})
+        rows.append({"Laiks": t, "Temperatūra °C": v, "kind": kind, "seg": seg})
+        prev = (t, v, kind)
+    return pd.DataFrame(rows)
+
+
+def chart_with_day_bands(value_col, mark):
+    night_layer = alt.Chart(nights).mark_rect(color="#1f3a6b", opacity=0.13).encode(
+        x="start:T", x2="end:T",
+    )
+    bands = alt.Chart(day_bands).mark_rect(color="gray").encode(
+        x="start:T",
+        x2="end:T",
+        opacity=alt.condition("datum.shaded", alt.value(0.10), alt.value(0.0)),
+        tooltip=[alt.Tooltip("label:N", title="Diena")],
+    )
+    separators = alt.Chart(day_bands.iloc[1:]).mark_rule(
+        color="gray", strokeDash=[4, 3], opacity=0.6
+    ).encode(x="start:T")
+    # Bieza horizontāla "0" līnija
+    zero_line = alt.Chart(pd.DataFrame({"y": [0]})).mark_rule(
+        color="gray", strokeWidth=2.5
+    ).encode(y="y:Q")
+    # Atzīme "Tagad"
+    now_df = pd.DataFrame({"Laiks": [now], "label": ["Tagad"]})
+    now_rule = alt.Chart(now_df).mark_rule(color="#f5a623", strokeWidth=2).encode(x="Laiks:T")
+    now_text = alt.Chart(now_df).mark_text(
+        color="#f5a623", align="left", baseline="top", dx=4, dy=4, fontWeight="bold"
+    ).encode(x="Laiks:T", y=alt.value(0), text="label:N")
+
+    x_axis = alt.X("Laiks:T", title=None, axis=alt.Axis(format="%d.%m.", tickCount="day"))
+    tooltip = [alt.Tooltip("Laiks:T", title="Laiks", format="%d.%m. %H:%M"),
+               alt.Tooltip(f"{value_col}:Q", format=".1f")]
+    if mark == "line":
+        # Līnija krāsojas pēc vērtības: zem 0 – zila, virs 0 – sarkana
+        data_layer = alt.Chart(temperature_segments()).mark_line(strokeWidth=2).encode(
+            x_axis,
+            y=f"{value_col}:Q",
+            color=alt.Color("kind:N", scale=alt.Scale(domain=["silts", "auksts"],
+                                                      range=[WARM_COLOR, COLD_COLOR]),
+                            legend=None),
+            detail="seg:N",
+            tooltip=tooltip,
+        )
+    else:
+        data_layer = alt.Chart(hourly).mark_bar(color=COLD_COLOR).encode(
+            x_axis, y=f"{value_col}:Q", tooltip=tooltip
+        )
+    layers = night_layer + bands + separators + zero_line + data_layer + now_rule + now_text
+    return layers.properties(height=350)
+
 
 tab1, tab2 = st.tabs(["🌡️ Temperatūra", "🌧️ Nokrišņi"])
 with tab1:
-    st.line_chart(hourly["Temperatūra °C"])
+    st.altair_chart(chart_with_day_bands("Temperatūra °C", "line"), width="stretch")
 with tab2:
-    st.bar_chart(hourly["Nokrišņi mm"])
+    st.altair_chart(chart_with_day_bands("Nokrišņi mm", "bar"), width="stretch")
+st.caption("🌙 Tumšāks fons – nakts (no saulrieta līdz saullēktam) · "
+           "🟧 Tagad · temperatūra: 🟥 virs 0 °C, 🟦 zem 0 °C")
 
 # Karte
 st.subheader("🗺️ Atrašanās vieta")
