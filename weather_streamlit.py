@@ -3,6 +3,10 @@
 Palaišana:  streamlit run weather_streamlit.py
 """
 
+import base64
+import html
+from pathlib import Path
+
 import altair as alt
 import pandas as pd
 import requests
@@ -69,7 +73,74 @@ def city_label(c):
 
 # ---------------- UI ----------------
 st.set_page_config(page_title="Laika ziņas", page_icon="🌦️", layout="wide")
-st.title("🌦️ Laika ziņas")
+
+
+HEADER_PATH = Path(__file__).parent / "assets" / "header.jpg"
+
+
+@st.cache_data
+def _load_b64(path, mtime):  # mtime kešatmiņas atslēgā – faila maiņa atjauno attēlu
+    return base64.b64encode(Path(path).read_bytes()).decode()
+
+
+def header_image_b64():
+    if not HEADER_PATH.exists():
+        return None
+    return _load_b64(str(HEADER_PATH), HEADER_PATH.stat().st_mtime)
+
+
+def render_header(slot, location=None, updated=None):
+    """Galvene ar pilnu fona attēlu; zem virsraksta – lokācija un atjaunošanas laiks."""
+    img = header_image_b64()
+    with slot.container():
+        if not img:
+            st.title("🌦️ Laika ziņas")
+            if location:
+                st.subheader(f"📍 {location}")
+                st.caption(f"Atjaunots: {updated} (vietējais laiks)")
+            return
+        location_html = ""
+        if location:
+            location_html = f"""
+            <div>
+                <div style="font-size:2rem; font-weight:700;">📍 {html.escape(location)}</div>
+                <div style="font-size:1rem; opacity:0.9;">Atjaunots: {updated} (vietējais laiks)</div>
+            </div>"""
+        header_html = f"""
+            <div style="
+                background-image:
+                    linear-gradient(180deg, rgba(0,0,0,0.45) 0%, rgba(0,0,0,0) 30%,
+                                    rgba(0,0,0,0) 65%, rgba(0,0,0,0.55) 100%),
+                    url('data:image/jpeg;base64,{img}');
+                background-size: cover;
+                background-position: center;
+                aspect-ratio: 1600 / 893;
+                width: 100%;
+                border-radius: 14px;
+                display: flex;
+                flex-direction: column;
+                justify-content: space-between;
+                padding: 1.6rem 2rem;
+                margin-bottom: 1.5rem;
+                box-sizing: border-box;
+                color: white;
+                text-shadow: 0 2px 8px rgba(0,0,0,0.75);
+                box-shadow: 0 4px 18px rgba(0,0,0,0.25);">
+                <div>
+                    <div style="font-size:2.8rem; font-weight:700; line-height:1.1;">🌦️ Laika ziņas</div>
+                    <div style="font-size:1.05rem; margin-top:0.3rem;">
+                        Laikapstākļi un prognoze jebkurai pasaules pilsētai</div>
+                </div>
+                {location_html}
+            </div>
+            """
+        # Vienā rindā, lai Markdown atkāpes/tukšās rindas neuztvertu kā koda bloku
+        one_line = " ".join(line.strip() for line in header_html.splitlines() if line.strip())
+        st.markdown(one_line, unsafe_allow_html=True)
+
+
+header_slot = st.empty()
+render_header(header_slot)
 
 with st.sidebar:
     st.header("Iestatījumi")
@@ -106,8 +177,7 @@ except requests.RequestException as e:
 cur = data["current"]
 daily = data["daily"]
 
-st.subheader(f"📍 {city_label(city)}")
-st.caption(f"Atjaunots: {cur['time'].replace('T', ' ')} (vietējais laiks)")
+render_header(header_slot, city_label(city), cur["time"].replace("T", " "))
 
 st.markdown(f"## {describe(cur['weather_code'])}")
 
