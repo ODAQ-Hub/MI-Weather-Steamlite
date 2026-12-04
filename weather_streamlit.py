@@ -124,9 +124,11 @@ st.divider()
 # Dienas prognoze
 st.subheader(f"📅 Prognoze {days} dienām")
 dates = pd.to_datetime(daily["time"])
-cols = st.columns(min(days, 7))
-for i, d in enumerate(dates[: len(cols)]):
-    with cols[i]:
+PER_ROW = 7
+for i, d in enumerate(dates):
+    if i % PER_ROW == 0:  # jauna rinda ik pēc 7 dienām
+        cols = st.columns(PER_ROW)
+    with cols[i % PER_ROW]:
         st.markdown(f"**{WEEKDAYS[d.weekday()]} {d.day}.{d.month:02d}.**")
         st.markdown(describe(daily["weather_code"][i]))
         st.markdown(f"{daily['temperature_2m_max'][i]:.0f}° / {daily['temperature_2m_min'][i]:.0f}°")
