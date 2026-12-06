@@ -1,3 +1,5 @@
 streamlit>=1.68.0
 pandas>=3.1.2
 requests>=2.34.2
+astral>=3.2
+tzdata

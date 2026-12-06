@@ -72,6 +72,29 @@ class RequestCacheTests(unittest.TestCase):
         fetch.return_value = []
         self.assertEqual(self.cache.get("riga", fetch)[0], [])
 
+    def test_minimum_refresh_and_server_expiry_cannot_be_bypassed(self):
+        cache = RequestCache(ttl=10800, force_interval=10800)
+        fetch = Mock(return_value={"expires": 50000})
+        with patch("weather_cache.time", return_value=30000):
+            cache.get("riga", fetch, expires_at=lambda value: value["expires"])
+            self.now += 10800
+            self.assertTrue(cache.get("riga", fetch, force=True)[2])
+            self.assertEqual(fetch.call_count, 1)
+            self.now += 9200
+            cache.get("riga", fetch, force=True)
+            self.assertEqual(fetch.call_count, 2)
+
+    def test_cache_does_not_evict_a_rate_limited_entry(self):
+        cache = RequestCache(ttl=10800, force_interval=10800, max_entries=1)
+        fetch = Mock(return_value={"data": 1})
+        cache.get("riga", fetch)
+        with self.assertRaises(requests.RequestException):
+            cache.get("other", fetch)
+        self.assertEqual(fetch.call_count, 1)
+        self.now += 10800
+        cache.get("other", fetch)
+        self.assertEqual(fetch.call_count, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

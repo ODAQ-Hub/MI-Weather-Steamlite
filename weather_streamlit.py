@@ -1,4 +1,4 @@
-"""Laika ziņu Streamlit aplikācija (dati: Open-Meteo, API atslēga nav vajadzīga).
+"""Laika ziņu Streamlit aplikācija (dati: Open-Meteo un MET Norway).
 
 Palaišana:  streamlit run weather_streamlit.py
 """
@@ -6,6 +6,7 @@ Palaišana:  streamlit run weather_streamlit.py
 import base64
 import html
 from pathlib import Path
+from zoneinfo import ZoneInfoNotFoundError
 
 import altair as alt
 import pandas as pd
@@ -13,6 +14,7 @@ import requests
 import streamlit as st
 
 from weather_cache import RequestCache
+from met_weather import fetch_met, met_coordinates, normalize_met, precipitation_series
 
 GEO_URL = "https://geocoding-api.open-meteo.com/v1/search"
 FORECAST_URL = "https://api.open-meteo.com/v1/forecast"
@@ -34,6 +36,23 @@ WEEKDAYS = ["P", "O", "T", "C", "Pk", "S", "Sv"]
 
 
 def describe(code):
+    if code is None:
+        return "❔ Nav datu"
+    if isinstance(code, str):
+        symbol = code.removesuffix("_day").removesuffix("_night").removesuffix("_polartwilight")
+        symbols = {
+            "clearsky": ("Skaidrs", "☀️"), "fair": ("Pārsvarā skaidrs", "🌤️"),
+            "partlycloudy": ("Daļēji mākoņains", "⛅"), "cloudy": ("Apmācies", "☁️"),
+            "fog": ("Migla", "🌫️"), "rain": ("Lietus", "🌧️"),
+            "lightrain": ("Neliels lietus", "🌧️"), "heavyrain": ("Stiprs lietus", "🌧️"),
+            "rainshowers": ("Lietusgāzes", "🌦️"), "lightrainshowers": ("Vieglas lietusgāzes", "🌦️"),
+            "heavyrainshowers": ("Spēcīgas lietusgāzes", "🌧️"),
+            "snow": ("Sniegs", "🌨️"), "lightsnow": ("Neliels sniegs", "🌨️"),
+            "heavysnow": ("Stiprs sniegs", "❄️"), "snowshowers": ("Sniegputenis", "🌨️"),
+            "sleet": ("Slapjš sniegs", "🌨️"), "sleetshowers": ("Slapja sniega brāzmas", "🌨️"),
+        }
+        text, icon = symbols.get(symbol, (f"MET Norway: {code}", "❔"))
+        return f"{icon} {text}"
     text, icon = WEATHER_CODES.get(code, (f"Nezināms ({code})", "❔"))
     return f"{icon} {text}"
 
@@ -63,12 +82,37 @@ def get_weather(lat, lon, days):
     }
     r = requests.get(FORECAST_URL, params=params, timeout=10)
     r.raise_for_status()
-    return r.json()
+    data = r.json()
+    try:
+        current = data["current"]
+        for field in ("time", "weather_code", "temperature_2m", "apparent_temperature",
+                      "relative_humidity_2m", "precipitation", "wind_speed_10m",
+                      "wind_direction_10m", "pressure_msl"):
+            if field not in current:
+                raise KeyError(field)
+        for section, fields in (
+            ("daily", ("time", "weather_code", "temperature_2m_max", "temperature_2m_min",
+                       "precipitation_sum", "wind_speed_10m_max", "sunrise", "sunset")),
+            ("hourly", ("time", "temperature_2m", "precipitation")),
+        ):
+            values = data[section]
+            length = len(values["time"])
+            if not length or any(len(values[field]) != length for field in fields):
+                raise ValueError(f"{section}: tukši dati vai atšķirīgs vērtību skaits")
+            pd.to_datetime(values["time"], errors="raise")
+        pd.Timestamp(current["time"])
+    except (KeyError, TypeError, ValueError, AttributeError) as error:
+        raise requests.RequestException(f"Open-Meteo atgrieza nederīgu prognozi: {error}") from error
+    return data
 
 
 @st.cache_resource
 def request_caches():
-    return RequestCache(ttl=3600), RequestCache(ttl=1200)
+    return (
+        RequestCache(ttl=3600),
+        RequestCache(ttl=1800, force_interval=1800),
+        RequestCache(ttl=10800, force_interval=10800, request_interval=0.051, max_entries=1024),
+    )
 
 
 def city_label(c):
@@ -152,14 +196,16 @@ with st.sidebar:
     query = st.text_input("Pilsēta", value="Rīga")
     days = st.slider("Prognozes dienas", 1, 14, 7)
     refresh = st.button("🔄 Atjaunot")
-    st.caption("Prognoze tiek saglabāta 20 minūtes.")
-    st.caption("Dati: [Open-Meteo](https://open-meteo.com)")
+    st.caption("Open-Meteo: 30 min; MET Norway: vismaz 3 h.")
+    st.caption("Dati: [Open-Meteo](https://open-meteo.com) · "
+               "[MET Norway](https://www.met.no/en) · "
+               "[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)")
 
 if not query.strip():
     st.info("Ievadi pilsētas nosaukumu sānjoslā.")
     st.stop()
 
-city_cache, weather_cache = request_caches()
+city_cache, weather_cache, met_cache = request_caches()
 city_query = query.strip()
 try:
     cities, city_error, _ = city_cache.get(
@@ -182,40 +228,94 @@ if len(cities) > 1:
 else:
     city = cities[0]
 
+lat, lon = city["latitude"], city["longitude"]
+open_data, met_data = None, None
+open_error, met_error = None, None
+open_limited, met_limited = False, False
 try:
-    lat, lon = city["latitude"], city["longitude"]
-    data, weather_error, refresh_limited = weather_cache.get(
+    open_data, open_error, open_limited = weather_cache.get(
         (lat, lon, days), lambda: get_weather(lat, lon, days), force=refresh
     )
-except requests.RequestException as e:
-    st.error(f"Neizdevās iegūt laika datus: {e}")
+except requests.RequestException as error:
+    open_error = error
+
+timezone_name = city.get("timezone") or (open_data or {}).get("timezone")
+try:
+    met_result, met_error, met_limited = met_cache.get(
+        met_coordinates(lat, lon), lambda previous: fetch_met(lat, lon, previous), force=refresh,
+        with_previous=True, expires_at=lambda result: result["expires"],
+    )
+    if met_result["deprecated"]:
+        st.warning("MET Norway norāda, ka izmantotā API versija ir novecojusi.")
+    if not timezone_name:
+        raise ValueError("pilsētai nav zināma laika josla")
+    met_data = normalize_met(met_result["payload"], {**city, "timezone": timezone_name}, days)
+except (requests.RequestException, KeyError, TypeError, ValueError, ZoneInfoNotFoundError) as error:
+    met_error = error
+
+if open_error is not None:
+    message = "tiek izmantoti pēdējie saglabātie dati" if open_data is not None else "dati nav pieejami"
+    st.warning(f"Open-Meteo: {message}. {open_error}")
+if met_error is not None:
+    message = "tiek izmantoti pēdējie saglabātie dati" if met_data is not None else "dati nav pieejami"
+    st.warning(f"MET Norway: {message}. {met_error}")
+if refresh and (open_limited or met_limited):
+    st.info("Daži dati vēl ir kešatmiņā; atjaunošana notiks pēc avota atļautā intervāla.")
+if open_data is None and met_data is None:
+    st.error("Neizdevās iegūt vai atrast saglabātu laika prognozi.")
     st.stop()
 
-if weather_error is not None:
-    st.warning(f"Neizdevās atjaunot laika datus; tiek rādīta pēdējā veiksmīgā prognoze: {weather_error}")
-elif refresh_limited:
-    st.info("Dati nesen atjaunoti. Nākamo manuālo atjaunošanu var veikt pēc vienas minūtes.")
+if open_data is not None and (open_error is None or met_data is None or met_error is not None):
+    data, source, weather_error = open_data, "Open-Meteo", open_error
+else:
+    data, source, weather_error = met_data, "MET Norway", met_error
 
-cur = data["current"]
-daily = data["daily"]
+cur, daily = data["current"], data["daily"]
+st.caption(f"Pašreizējie rādītāji un dienu tabula: {source}. "
+           + ("MET Norway dienas temperatūra un vējš aprēķināti no pieejamajiem prognozes punktiem."
+              if source == "MET Norway" else ""))
+if open_data is not None:
+    st.caption(f"Open-Meteo datu laiks: {open_data['current']['time'].replace('T', ' ')}"
+               + (" (saglabātie dati)" if open_error is not None else ""))
+if met_data is not None:
+    updated = met_data["updated_at"]
+    if updated:
+        try:
+            updated = pd.Timestamp(updated).tz_convert(timezone_name).strftime("%Y-%m-%d %H:%M")
+        except (TypeError, ValueError):
+            st.warning("MET Norway modeļa atjauninājuma laiku neizdevās nolasīt.")
+            updated = None
+    st.caption(f"MET Norway modeļa atjauninājums: {updated or 'nav norādīts'}"
+               + (" (saglabātie dati)" if met_error is not None else ""))
+if met_data is not None and len(met_data["daily"]["time"]) < days:
+    st.info(f"MET Norway prognoze pieejama {len(met_data['daily']['time'])} dienām.")
 
 render_header(header_slot, city_label(city), cur["time"].replace("T", " "))
 
 st.markdown(f"## {describe(cur['weather_code'])}")
 
 c1, c2, c3, c4, c5 = st.columns(5)
-c1.metric("🌡️ Temperatūra", f"{cur['temperature_2m']:.1f} °C",
-          f"jūtas kā {cur['apparent_temperature']:.1f} °C", delta_color="off")
-c2.metric("💧 Mitrums", f"{cur['relative_humidity_2m']} %")
-c3.metric("🌬️ Vējš", f"{cur['wind_speed_10m']:.1f} m/s", wind_dir(cur["wind_direction_10m"]),
+def format_value(value, suffix="", precision=1):
+    return "Nav datu" if value is None or pd.isna(value) else f"{value:.{precision}f}{suffix}"
+
+
+apparent = cur.get("apparent_temperature")
+c1.metric("🌡️ Temperatūra", format_value(cur.get("temperature_2m"), " °C"),
+          f"jūtas kā {format_value(apparent, ' °C')}" if apparent is not None else None, delta_color="off")
+c2.metric("💧 Mitrums", format_value(cur.get("relative_humidity_2m"), " %", 0))
+direction = cur.get("wind_direction_10m")
+c3.metric("🌬️ Vējš", format_value(cur.get("wind_speed_10m"), " m/s"), wind_dir(direction) if direction is not None else None,
           delta_color="off")
-c4.metric("🌧️ Nokrišņi", f"{cur['precipitation']} mm")
-c5.metric("📊 Spiediens", f"{cur['pressure_msl']:.0f} hPa")
+precipitation_label = "🌧️ Nokrišņi"
+if source == "MET Norway" and cur.get("precipitation_hours"):
+    precipitation_label += f" ({cur['precipitation_hours']} h prognoze)"
+c4.metric(precipitation_label, format_value(cur.get("precipitation"), " mm"))
+c5.metric("📊 Spiediens", format_value(cur.get("pressure_msl"), " hPa", 0))
 
 st.divider()
 
 # Dienas prognoze
-st.subheader(f"📅 Prognoze {days} dienām")
+st.subheader(f"📅 Prognoze {len(daily['time'])} dienām")
 dates = pd.to_datetime(daily["time"])
 PER_ROW = 7
 for i, d in enumerate(dates):
@@ -224,8 +324,9 @@ for i, d in enumerate(dates):
     with cols[i % PER_ROW], st.container(border=True):
         st.markdown(f"**{WEEKDAYS[d.weekday()]} {d.day}.{d.month:02d}.**")
         st.markdown(describe(daily["weather_code"][i]))
-        st.markdown(f"{daily['temperature_2m_max'][i]:.0f}° / {daily['temperature_2m_min'][i]:.0f}°")
-        st.caption(f"{daily['precipitation_sum'][i]:.1f} mm")
+        st.markdown(f"{format_value(daily['temperature_2m_max'][i], '°', 0)} / "
+                    f"{format_value(daily['temperature_2m_min'][i], '°', 0)}")
+        st.caption(format_value(daily["precipitation_sum"][i], " mm"))
 
 daily_df = pd.DataFrame({
     "Datums": dates.strftime("%d.%m.%Y"),
@@ -234,42 +335,57 @@ daily_df = pd.DataFrame({
     "Max °C": daily["temperature_2m_max"],
     "Nokrišņi mm": daily["precipitation_sum"],
     "Max vējš m/s": daily["wind_speed_10m_max"],
-    "Saullēkts": [t[-5:] for t in daily["sunrise"]],
-    "Saulriets": [t[-5:] for t in daily["sunset"]],
+    "Saullēkts": [pd.Timestamp(t).strftime("%H:%M") if t else "Nav datu" for t in daily["sunrise"]],
+    "Saulriets": [pd.Timestamp(t).strftime("%H:%M") if t else "Nav datu" for t in daily["sunset"]],
 })
 with st.expander("Detalizēta tabula"):
     st.dataframe(daily_df, hide_index=True, width="stretch")
 
-# Stundu grafiki
-st.subheader("📈 Temperatūra un nokrišņi pa stundām")
-hourly = pd.DataFrame({
-    "Laiks": pd.to_datetime(data["hourly"]["time"]),
-    "Temperatūra °C": data["hourly"]["temperature_2m"],
-    "Nokrišņi mm": data["hourly"]["precipitation"],
-})
+# Prognožu grafiki
+st.subheader("📈 Temperatūra un nokrišņi")
+hourly_sources = {
+    name: pd.DataFrame({
+        "Laiks": pd.to_datetime(forecast["hourly"]["time"]),
+        "Temperatūra °C": forecast["hourly"]["temperature_2m"],
+    })
+    for name, forecast in (("Open-Meteo", open_data), ("MET Norway", met_data))
+    if forecast is not None
+}
+if timezone_name:
+    try:
+        precipitation = precipitation_series(open_data, met_data, timezone_name, days)
+    except (ValueError, KeyError, TypeError, ZoneInfoNotFoundError) as error:
+        st.warning(f"Neizdevās salīdzināt nokrišņu datus: {error}")
+        precipitation = pd.DataFrame(columns=["Sākums UTC", "Beigas UTC", "Sākums", "Beigas",
+                                              "Nokrišņi mm", "Open-Meteo", "MET Norway", "Avots", "Periods"])
+else:
+    st.warning("Nokrišņu grafiks nav pieejams: pilsētai nav zināma laika josla.")
+    precipitation = pd.DataFrame(columns=["Sākums UTC", "Beigas UTC", "Sākums", "Beigas",
+                                          "Nokrišņi mm", "Open-Meteo", "MET Norway", "Avots", "Periods"])
 
 WARM_COLOR = "#e4572e"
 COLD_COLOR = "#2e86de"
 
 # Fona joslas: katra diena ir savs taisnstūris, katra otrā – par 10% tumšāka
-day_bands = pd.DataFrame({"start": dates, "end": dates + pd.Timedelta(days=1)})
+all_dates = sorted({pd.Timestamp(day) for forecast in (open_data, met_data) if forecast is not None
+                    for day in forecast["daily"]["time"]})
+day_bands = pd.DataFrame({"start": all_dates})
+day_bands["end"] = day_bands["start"] + pd.Timedelta(days=1)
 day_bands["shaded"] = [i % 2 == 1 for i in range(len(day_bands))]
-day_bands["label"] = [f"{WEEKDAYS[d.weekday()]} {d.day}.{d.month:02d}." for d in dates]
+day_bands["label"] = [f"{WEEKDAYS[d.weekday()]} {d.day}.{d.month:02d}." for d in all_dates]
 
 
 def night_periods():
     """Nakts intervāli: no saulrieta līdz nākamās dienas saullēktam."""
     sunrises = [pd.to_datetime(t) if t else None for t in daily["sunrise"]]
     sunsets = [pd.to_datetime(t) if t else None for t in daily["sunset"]]
-    chart_start, chart_end = dates[0], dates[-1] + pd.Timedelta(days=1)
-    edges = [chart_start]  # pirms pirmā saullēkta ir nakts
-    for rise, sset in zip(sunrises, sunsets):
-        if rise is None or sset is None:  # polārā diena/nakts – izlaižam
-            continue
-        edges += [rise, sset]
-    edges.append(chart_end)
-    rows = [{"start": edges[i], "end": edges[i + 1]} for i in range(0, len(edges) - 1, 2)
-            if edges[i] < edges[i + 1]]
+    rows = []
+    for day, rise, sset in zip(dates, sunrises, sunsets):
+        end = day + pd.Timedelta(days=1)
+        if rise is not None and day <= rise <= end:
+            rows.append({"start": day, "end": rise})
+        if sset is not None and day <= sset <= end:
+            rows.append({"start": sset, "end": end})
     return pd.DataFrame(rows, columns=["start", "end"])
 
 
@@ -277,12 +393,14 @@ nights = night_periods()
 now = pd.to_datetime(cur["time"])  # pilsētas vietējais laiks
 
 
-def temperature_segments():
+def temperature_segments(hourly):
     """Sadala temperatūras līniju siltajos (>= 0) un aukstajos (< 0) posmos.
     Nulles šķērsošanas vietā ievieto punktu ar 0 °C, lai krāsas saskartos bez spraugām."""
     rows, seg, prev = [], 0, None
     for t, v in zip(hourly["Laiks"], hourly["Temperatūra °C"]):
         if v is None or pd.isna(v):
+            prev = None
+            seg += 1
             continue
         kind = "silts" if v >= 0 else "auksts"
         if prev is not None and kind != prev[2]:
@@ -293,20 +411,47 @@ def temperature_segments():
             rows.append({"Laiks": tc, "Temperatūra °C": 0.0, "kind": kind, "seg": seg})
         rows.append({"Laiks": t, "Temperatūra °C": v, "kind": kind, "seg": seg})
         prev = (t, v, kind)
-    return pd.DataFrame(rows)
+    return pd.DataFrame(rows, columns=["Laiks", "Temperatūra °C", "kind", "seg"])
 
 
-def chart_with_day_bands(value_col, mark):
-    night_layer = alt.Chart(nights).mark_rect(color="#1f3a6b", opacity=0.13).encode(
-        x="start:T", x2="end:T",
+def chart_with_day_bands(value_col):
+    chart_nights = nights
+    chart_bands = day_bands
+    chart_now = now
+    axis = alt.Axis(format="%d.%m.", tickCount="day")
+    scale = alt.Undefined
+    if value_col == "Nokrišņi mm" and not precipitation.empty:
+        def local_to_utc(value):
+            return pd.Timestamp(value).tz_localize(
+                timezone_name, ambiguous=False, nonexistent="shift_forward"
+            ).tz_convert("UTC")
+
+        chart_nights = nights.copy()
+        chart_bands = day_bands.copy()
+        for field in ("start", "end"):
+            chart_nights[field] = chart_nights[field].map(local_to_utc)
+            chart_bands[field] = chart_bands[field].map(local_to_utc)
+        chart_now = local_to_utc(now)
+        ticks = [alt.DateTime(
+            year=value.year, month=value.month, date=value.day, hours=value.hour,
+            minutes=value.minute, seconds=value.second, utc=True
+        ) for value in chart_bands["start"]]
+        tick_millis = [int(value.timestamp() * 1000) for value in chart_bands["start"]]
+        labels = [date.strftime("%d.%m.") for date in all_dates]
+        label_expr = " : ".join(f"datum.value == {tick} ? '{label}'" for tick, label in zip(tick_millis, labels)) + " : ''"
+        axis = alt.Axis(values=ticks, labelExpr=label_expr)
+        scale = alt.Scale(type="utc")
+
+    night_layer = alt.Chart(chart_nights).mark_rect(color="#1f3a6b", opacity=0.13).encode(
+        x=alt.X("start:T", title=None, axis=axis, scale=scale), x2="end:T",
     )
-    bands = alt.Chart(day_bands).mark_rect(color="gray").encode(
+    bands = alt.Chart(chart_bands).mark_rect(color="gray").encode(
         x="start:T",
         x2="end:T",
         opacity=alt.condition("datum.shaded", alt.value(0.10), alt.value(0.0)),
         tooltip=[alt.Tooltip("label:N", title="Diena")],
     )
-    separators = alt.Chart(day_bands.iloc[1:]).mark_rule(
+    separators = alt.Chart(chart_bands.iloc[1:]).mark_rule(
         color="gray", strokeDash=[4, 3], opacity=0.6
     ).encode(x="start:T")
     # Bieza horizontāla "0" līnija
@@ -315,39 +460,61 @@ def chart_with_day_bands(value_col, mark):
     ).encode(y="y:Q")
     # Atzīme "Tagad"
     now_label = "Datu laiks" if weather_error is not None else "Tagad"
-    now_df = pd.DataFrame({"Laiks": [now], "label": [now_label]})
+    now_df = pd.DataFrame({"Laiks": [chart_now], "label": [now_label]})
     now_rule = alt.Chart(now_df).mark_rule(color="#f5a623", strokeWidth=2).encode(x="Laiks:T")
     now_text = alt.Chart(now_df).mark_text(
         color="#f5a623", align="left", baseline="top", dx=4, dy=4, fontWeight="bold"
     ).encode(x="Laiks:T", y=alt.value(0), text="label:N")
 
-    x_axis = alt.X("Laiks:T", title=None, axis=alt.Axis(format="%d.%m.", tickCount="day"))
-    tooltip = [alt.Tooltip("Laiks:T", title="Laiks", format="%d.%m. %H:%M"),
-               alt.Tooltip(f"{value_col}:Q", format=".1f")]
-    if mark == "line":
-        # Līnija krāsojas pēc vērtības: zem 0 – zila, virs 0 – sarkana
-        data_layer = alt.Chart(temperature_segments()).mark_line(strokeWidth=2).encode(
-            x_axis,
-            y=f"{value_col}:Q",
-            color=alt.Color("kind:N", scale=alt.Scale(domain=["silts", "auksts"],
-                                                      range=[WARM_COLOR, COLD_COLOR]),
-                            legend=None),
-            detail="seg:N",
-            tooltip=tooltip,
-        )
-    else:
-        data_layer = alt.Chart(hourly).mark_bar(color=COLD_COLOR).encode(
-            x_axis, y=f"{value_col}:Q", tooltip=tooltip
-        )
-    layers = night_layer + bands + separators + zero_line + data_layer + now_rule + now_text
+    x_axis = alt.X("Laiks:T", title=None, axis=axis, scale=scale)
+    layers = night_layer + bands + separators + zero_line
+    for name in ("Open-Meteo", "MET Norway"):
+        dash = [1, 0] if name == "Open-Meteo" else [2, 4]
+        if value_col == "Temperatūra °C":
+            if name not in hourly_sources:
+                continue
+            frame = temperature_segments(hourly_sources[name])
+            frame["Avots"] = name
+            data_layer = alt.Chart(frame).mark_line(strokeWidth=2, strokeDash=dash, point=True).encode(
+                x_axis,
+                y=alt.Y(f"{value_col}:Q"),
+                color=alt.Color("kind:N", scale=alt.Scale(domain=["silts", "auksts"],
+                                                          range=[WARM_COLOR, COLD_COLOR]),
+                                legend=None),
+                detail="seg:N",
+                tooltip=[alt.Tooltip("Avots:N"), alt.Tooltip("Laiks:T", title="Laiks", format="%d.%m. %H:%M"),
+                         alt.Tooltip(f"{value_col}:Q", format=".1f")],
+            )
+        else:
+            frame = precipitation[precipitation["Avots"] == name]
+            if frame.empty:
+                continue
+            stroke = "#173b78" if name == "Open-Meteo" else "#16803c"
+            width = 4 if name == "Open-Meteo" else 2
+            data_layer = alt.Chart(frame).mark_rect(
+                fill=stroke, fillOpacity=0.12, stroke=stroke, strokeOpacity=1, strokeWidth=width
+            ).encode(
+                x=alt.X("Sākums UTC:T", title=None, axis=axis, scale=scale),
+                x2="Beigas UTC:T",
+                y=alt.Y(f"{value_col}:Q", title="Nokrišņi (mm attiecīgajā periodā)"),
+                y2=alt.Y2(datum=0),
+                tooltip=[alt.Tooltip("Avots:N"), alt.Tooltip("Sākums:N", title="Perioda sākums"),
+                         alt.Tooltip("Beigas:N", title="Perioda beigas"), alt.Tooltip("Periods:N"),
+                         alt.Tooltip("Open-Meteo:N"), alt.Tooltip("MET Norway:N")],
+            )
+        layers = layers + data_layer
+    layers = layers + now_rule + now_text
     return layers.properties(height=350)
 
 
 tab1, tab2 = st.tabs(["🌡️ Temperatūra", "🌧️ Nokrišņi"])
 with tab1:
-    st.altair_chart(chart_with_day_bands("Temperatūra °C", "line"), width="stretch")
+    st.caption("Open-Meteo: nepārtraukta līnija · MET Norway: punktota līnija.")
+    st.altair_chart(chart_with_day_bands("Temperatūra °C"), width="stretch")
 with tab2:
-    st.altair_chart(chart_with_day_bands("Nokrišņi mm", "bar"), width="stretch")
+    st.caption("🟦 Open-Meteo · 🟩 MET Norway. Stabiņu platums atbilst perioda ilgumam; "
+               "nokrišņus var salīdzināt tikai vienādiem periodiem.")
+    st.altair_chart(chart_with_day_bands("Nokrišņi mm"), width="stretch")
 time_caption = "datu laiks" if weather_error is not None else "Tagad"
 st.caption("🌙 Tumšāks fons – nakts (no saulrieta līdz saullēktam) · "
            f"🟧 {time_caption} · temperatūra: 🟥 virs 0 °C, 🟦 zem 0 °C")
