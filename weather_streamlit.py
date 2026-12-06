@@ -12,6 +12,8 @@ import pandas as pd
 import requests
 import streamlit as st
 
+from weather_cache import RequestCache
+
 GEO_URL = "https://geocoding-api.open-meteo.com/v1/search"
 FORECAST_URL = "https://api.open-meteo.com/v1/forecast"
 
@@ -40,14 +42,12 @@ def wind_dir(degrees):
     return WIND_DIRECTIONS[round(degrees / 45) % 8]
 
 
-@st.cache_data(ttl=3600)
 def search_cities(name):
     r = requests.get(GEO_URL, params={"name": name, "count": 10, "language": "lv"}, timeout=10)
     r.raise_for_status()
     return r.json().get("results", [])
 
 
-@st.cache_data(ttl=600)
 def get_weather(lat, lon, days):
     params = {
         "latitude": lat,
@@ -64,6 +64,11 @@ def get_weather(lat, lon, days):
     r = requests.get(FORECAST_URL, params=params, timeout=10)
     r.raise_for_status()
     return r.json()
+
+
+@st.cache_resource
+def request_caches():
+    return RequestCache(ttl=3600), RequestCache(ttl=1200)
 
 
 def city_label(c):
@@ -146,17 +151,26 @@ with st.sidebar:
     st.header("Iestatījumi")
     query = st.text_input("Pilsēta", value="Rīga")
     days = st.slider("Prognozes dienas", 1, 14, 7)
+    refresh = st.button("🔄 Atjaunot")
+    st.caption("Prognoze tiek saglabāta 20 minūtes.")
     st.caption("Dati: [Open-Meteo](https://open-meteo.com)")
 
 if not query.strip():
     st.info("Ievadi pilsētas nosaukumu sānjoslā.")
     st.stop()
 
+city_cache, weather_cache = request_caches()
+city_query = query.strip()
 try:
-    cities = search_cities(query.strip())
+    cities, city_error, _ = city_cache.get(
+        city_query.casefold(), lambda: search_cities(city_query)
+    )
 except requests.RequestException as e:
     st.error(f"Neizdevās sazināties ar serveri: {e}")
     st.stop()
+
+if city_error is not None:
+    st.warning(f"Neizdevās atjaunot pilsētu sarakstu; tiek izmantoti iepriekšējie dati: {city_error}")
 
 if not cities:
     st.warning(f"Pilsēta **{query}** netika atrasta.")
@@ -169,10 +183,18 @@ else:
     city = cities[0]
 
 try:
-    data = get_weather(city["latitude"], city["longitude"], days)
+    lat, lon = city["latitude"], city["longitude"]
+    data, weather_error, refresh_limited = weather_cache.get(
+        (lat, lon, days), lambda: get_weather(lat, lon, days), force=refresh
+    )
 except requests.RequestException as e:
     st.error(f"Neizdevās iegūt laika datus: {e}")
     st.stop()
+
+if weather_error is not None:
+    st.warning(f"Neizdevās atjaunot laika datus; tiek rādīta pēdējā veiksmīgā prognoze: {weather_error}")
+elif refresh_limited:
+    st.info("Dati nesen atjaunoti. Nākamo manuālo atjaunošanu var veikt pēc vienas minūtes.")
 
 cur = data["current"]
 daily = data["daily"]
@@ -292,7 +314,8 @@ def chart_with_day_bands(value_col, mark):
         color="gray", strokeWidth=2.5
     ).encode(y="y:Q")
     # Atzīme "Tagad"
-    now_df = pd.DataFrame({"Laiks": [now], "label": ["Tagad"]})
+    now_label = "Datu laiks" if weather_error is not None else "Tagad"
+    now_df = pd.DataFrame({"Laiks": [now], "label": [now_label]})
     now_rule = alt.Chart(now_df).mark_rule(color="#f5a623", strokeWidth=2).encode(x="Laiks:T")
     now_text = alt.Chart(now_df).mark_text(
         color="#f5a623", align="left", baseline="top", dx=4, dy=4, fontWeight="bold"
@@ -325,8 +348,9 @@ with tab1:
     st.altair_chart(chart_with_day_bands("Temperatūra °C", "line"), width="stretch")
 with tab2:
     st.altair_chart(chart_with_day_bands("Nokrišņi mm", "bar"), width="stretch")
+time_caption = "datu laiks" if weather_error is not None else "Tagad"
 st.caption("🌙 Tumšāks fons – nakts (no saulrieta līdz saullēktam) · "
-           "🟧 Tagad · temperatūra: 🟥 virs 0 °C, 🟦 zem 0 °C")
+           f"🟧 {time_caption} · temperatūra: 🟥 virs 0 °C, 🟦 zem 0 °C")
 
 # Karte
 st.subheader("🗺️ Atrašanās vieta")

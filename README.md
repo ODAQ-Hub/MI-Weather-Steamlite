@@ -13,12 +13,16 @@ Aplikācija ir publicēta Streamlit Community Cloud, un to var lietot bez instal
 1. Sānjoslā ievadi pilsētas nosaukumu (piem., "Rīga" vai "Liepāja").
 2. Ja ir vairākas vietas ar tādu pašu nosaukumu, izvēlies īsto no saraksta.
 3. Ar slīdni izvēlies, cik dienām rādīt prognozi (1–14).
+4. Nospied **Atjaunot**, lai pieprasītu jaunus laika datus. Manuālu atjaunošanu var veikt ne biežāk kā reizi minūtē.
 
 > Ja aplikācija kādu laiku nav lietota, Streamlit to iemidzina. Tad nospied **"Yes, get this app back up!"** un pagaidi dažas sekundes.
 
 ## Iespējas
 
 - Pilsētas meklēšana (der arī latviski, piem., "Rīga"). Ja vietas nosaukums atkārtojas, var izvēlēties īsto
+- Prognozes tiek saglabātas kešatmiņā 20 minūtes. Ja atjaunošana neizdodas, rāda pēdējo veiksmīgo prognozi tai pašai pilsētai un dienu skaitam ar brīdinājumu
+- Kešatmiņa ir kopīga lietotnes sesijām un atrodas atmiņā; pēc lietotnes restartēšanas vai vecāku ierakstu izņemšanas tā vairs nav pieejama
+- Pēc pieprasījuma kļūdas atkārtotus mēģinājumus ierobežo vismaz uz minūti; 429 atbildei ievēro arī `Retry-After` galveni, ja tā ir norādīta
 - Pašreizējais laiks: temperatūra un kāda tā jūtas, mitrums, vējš ar virzienu, nokrišņi, spiediens
 - Prognoze 1–14 dienām: katra diena atsevišķā rāmītī, kā arī detalizēta tabula (ar saullēktu un saulrietu)
 - Temperatūras un nokrišņu grafiki pa stundām:
